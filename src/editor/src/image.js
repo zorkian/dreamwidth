@@ -42,11 +42,12 @@ function sizeFromStyle(img) {
     const max = stylePixels(style["max-width"]);
     if (!width && !height && !max) return false;
 
-    // A side set in the style leaves the other to the style too, so that an
-    // attribute holding the full size can't stretch the picture.
-    if (!width && !height) {
-        width = style.width == "auto" ? null : img.getAttribute("width");
-        height = style.height == "auto" ? null : img.getAttribute("height");
+    // A side the style doesn't set keeps its attribute, except that a pair of
+    // them, usually the full size, would stretch a picture resized on one side.
+    const pair = img.hasAttribute("width") && img.hasAttribute("height");
+    if (!pair || (!width && !height)) {
+        if (!width && style.width != "auto") width = img.getAttribute("width");
+        if (!height && style.height != "auto") height = img.getAttribute("height");
     }
     if (max && (width === null ? !height : !(Number(width) <= max))) {
         width = max;
@@ -60,10 +61,15 @@ function sizeFromStyle(img) {
         else img.setAttribute(name, value);
     });
 
-    // Left in the style, the old size would override an edited one.
+    // Left in the style, the old size would override an edited one. A relative
+    // limit stays, and a relative width that was capped becomes one, so that
+    // the picture still fits a narrow space.
     const decls = parseStyle(img.getAttribute("style"));
     if (decls) {
-        const rest = decls.filter(([prop]) => !SIZE_PROPS.includes(prop));
+        const rest = decls.filter(
+            ([prop]) => !SIZE_PROPS.includes(prop) || (prop == "max-width" && !max)
+        );
+        if (max && /%$/.test(style.width)) rest.push(["max-width", style.width]);
         if (rest.length) img.setAttribute("style", formatStyle(rest));
         else img.removeAttribute("style");
     }

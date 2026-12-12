@@ -18977,9 +18977,10 @@ var DWEditor = (() => {
     let height = stylePixels(style.height);
     const max = stylePixels(style["max-width"]);
     if (!width && !height && !max) return false;
-    if (!width && !height) {
-      width = style.width == "auto" ? null : img.getAttribute("width");
-      height = style.height == "auto" ? null : img.getAttribute("height");
+    const pair = img.hasAttribute("width") && img.hasAttribute("height");
+    if (!pair || !width && !height) {
+      if (!width && style.width != "auto") width = img.getAttribute("width");
+      if (!height && style.height != "auto") height = img.getAttribute("height");
     }
     if (max && (width === null ? !height : !(Number(width) <= max))) {
       width = max;
@@ -18994,7 +18995,10 @@ var DWEditor = (() => {
     });
     const decls = parseStyle(img.getAttribute("style"));
     if (decls) {
-      const rest = decls.filter(([prop]) => !SIZE_PROPS.includes(prop));
+      const rest = decls.filter(
+        ([prop]) => !SIZE_PROPS.includes(prop) || prop == "max-width" && !max
+      );
+      if (max && /%$/.test(style.width)) rest.push(["max-width", style.width]);
       if (rest.length) img.setAttribute("style", formatStyle(rest));
       else img.removeAttribute("style");
     }

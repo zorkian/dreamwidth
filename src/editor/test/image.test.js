@@ -352,6 +352,8 @@ test("a pasted image keeps the size its inline style gives it", async () => {
         ['width="200" height="100"', "max-width: 500px", "200", "100"],
         ["", "width: 100%; max-width: 500px", "500", null],
         ['width="640"', "width: 50%", "640", null],
+        ['height="100"', "width: 300px", "300", "100"],
+        ["", "width: 500px; max-width: 100%", "500", null],
     ];
     await withEditor("", (view) => {
         for (const [attrs, style, width, height] of cases) {
@@ -372,8 +374,12 @@ test("a pasted image keeps the size its inline style gives it", async () => {
                 select(view, imagePositions(view)[0]);
                 assert.deepEqual(size(), [width, height], style);
                 // A size still in the style would override an edited one.
+                const out = getHTML("image-test");
                 if (!style.includes("width: 50%"))
-                    assert.doesNotMatch(getHTML("image-test"), /width:|height:/, style);
+                    assert.doesNotMatch(out, /[" ](width|height):/, style);
+                // A styled block keeps the image fitting a narrow space.
+                if (open && style.includes("100%"))
+                    assert.match(out, /max-width: 100%/, style);
             }
         }
     });
