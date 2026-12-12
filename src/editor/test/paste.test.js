@@ -51,6 +51,20 @@ test("a styled block pasted into a paragraph stays a block", async () => {
     assert.doesNotMatch(out, /beforebox|boxafter/);
 });
 
+test("a styled block keeps its attributes when pasted into an empty entry", async () => {
+    const { mount, unmount, getHTML } = await import("../src/index.js");
+    const textarea = document.body.appendChild(document.createElement("textarea"));
+    textarea.id = "paste-styled-empty";
+    const { view } = mount("paste-styled-empty");
+    try {
+        view.pasteHTML('<div class="callout" style="border: 1px solid red">box</div>', {});
+        assert.match(getHTML("paste-styled-empty"), /<div[^>]* class="callout"[^>]*>box<\/div>/);
+    } finally {
+        unmount("paste-styled-empty");
+        textarea.remove();
+    }
+});
+
 test("only styled blocks are reshaped", () => {
     const meta = '<meta charset="utf-8"><b style="font-weight:normal"><p>a</p><p>b</p></b>';
     assert.equal(importPastedHTML(meta), meta);

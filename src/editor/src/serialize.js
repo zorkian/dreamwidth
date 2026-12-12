@@ -49,7 +49,13 @@
 // 'perldoc perlartistic' or 'perldoc perlgpl'.
 
 import { DOMParser as PMDOMParser, DOMSerializer } from "prosemirror-model";
-import { render, safeForView, GENERIC_BLOCK_TAGS, GENERIC_INLINE_TAGS } from "./schema.js";
+import {
+    render,
+    safeForView,
+    alignedDivAttrs,
+    GENERIC_BLOCK_TAGS,
+    GENERIC_INLINE_TAGS,
+} from "./schema.js";
 import {
     parseStyle,
     formatStyle,
@@ -1861,18 +1867,17 @@ export function importHTML(schema, html, opts) {
     return PMDOMParser.fromSchema(schema).parse(tpl.content);
 }
 
-// Pasted HTML with its <div> and <center> blocks that carry a style or
-// alignment shaped as importHTML would shape them, for the schema to read as it
-// does a saved entry: such a block keeps its style rather than being flattened
-// to paragraphs. Only those blocks are touched, so the rest of the clipboard reads as it always has.
-// Returns the markup as it came when there are none.
+// Shape pasted styled or aligned div and center blocks as in a saved entry.
+// The schema already reads a div with only an align attribute and inline
+// content as an aligned paragraph.
 export function importPastedHTML(html) {
     const tpl = document.createElement("template");
     tpl.innerHTML = html;
     const styled = Array.from(tpl.content.children).filter(
         (el) =>
             /^(?:div|center)$/.test(el.localName) &&
-            (el.hasAttribute("style") || el.hasAttribute("align"))
+            (el.hasAttribute("style") || el.hasAttribute("align")) &&
+            !(el.localName == "div" && el.attributes.length == 1 && alignedDivAttrs(el))
     );
     if (!styled.length) return html;
     styled.forEach((el) => {
