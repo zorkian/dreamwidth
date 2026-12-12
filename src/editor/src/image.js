@@ -1,7 +1,8 @@
 // src/editor/src/image.js
 //
 // Images: making one from a dialog's values, editing one already in the
-// document, and the dialogs' width and height fields.
+// document, the dialogs' width and height fields, and the inline size of a
+// pasted one.
 //
 // Authors:
 //     Mark Smith <mark@qq.is>
@@ -15,12 +16,69 @@
 import { NodeSelection } from "prosemirror-state";
 import { linkNode } from "./link.js";
 import { newLinkIdentity } from "./schema.js";
+import { appliedStyle, formatStyle, parseStyle } from "./style.js";
 
 const PIXELS = /^0*[1-9]\d*$/;
 
 // Alignment and spacing have no attribute of their own on the image node; they
 // ride in `extra` with the rest of what the toolbar doesn't model.
 const LAYOUT = ["align", "hspace", "vspace"];
+
+const SIZE_PROPS = ["width", "height", "max-width"];
+
+// A CSS length in whole pixels, or null for anything else.
+function stylePixels(value) {
+    const m = /^(\d*\.?\d+)px$/.exec(value || "");
+    return (m && Math.round(Number(m[1]))) || null;
+}
+
+// Move an image's inline pixel size to its width and height attributes, which
+// the editor keeps and the size controls set. Returns whether it had one.
+function sizeFromStyle(img) {
+    const style = {};
+    appliedStyle(img.getAttribute("style")).forEach(([prop, value]) => (style[prop] = value));
+    let width = stylePixels(style.width);
+    let height = stylePixels(style.height);
+    const max = stylePixels(style["max-width"]);
+    if (!width && !height && !max) return false;
+
+    // A side set in the style leaves the other to the style too, so that an
+    // attribute holding the full size can't stretch the picture.
+    if (!width && !height) {
+        width = style.width == "auto" ? null : img.getAttribute("width");
+        height = style.height == "auto" ? null : img.getAttribute("height");
+    }
+    if (max && (width === null ? !height : !(Number(width) <= max))) {
+        width = max;
+        height = null;
+    }
+    [
+        ["width", width],
+        ["height", height],
+    ].forEach(([name, value]) => {
+        if (value === null) img.removeAttribute(name);
+        else img.setAttribute(name, value);
+    });
+
+    // Left in the style, the old size would override an edited one.
+    const decls = parseStyle(img.getAttribute("style"));
+    if (decls) {
+        const rest = decls.filter(([prop]) => !SIZE_PROPS.includes(prop));
+        if (rest.length) img.setAttribute("style", formatStyle(rest));
+        else img.removeAttribute("style");
+    }
+    return true;
+}
+
+// Pasted HTML with its images' inline sizes moved to attributes. HTML with no
+// such size is returned exactly as it came.
+export function sizePastedImages(html) {
+    // Template content is inert: nothing in it loads or runs.
+    const tpl = document.createElement("template");
+    tpl.innerHTML = html;
+    const sized = Array.from(tpl.content.querySelectorAll("img[style]")).filter(sizeFromStyle);
+    return sized.length ? tpl.innerHTML : html;
+}
 
 // An attribute as a one-line form field holds it.
 function fieldValue(value) {

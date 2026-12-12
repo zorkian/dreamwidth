@@ -18965,6 +18965,47 @@ var DWEditor = (() => {
   // src/image.js
   var PIXELS = /^0*[1-9]\d*$/;
   var LAYOUT = ["align", "hspace", "vspace"];
+  var SIZE_PROPS = ["width", "height", "max-width"];
+  function stylePixels(value) {
+    const m = /^(\d*\.?\d+)px$/.exec(value || "");
+    return m && Math.round(Number(m[1])) || null;
+  }
+  function sizeFromStyle(img) {
+    const style = {};
+    appliedStyle(img.getAttribute("style")).forEach(([prop, value]) => style[prop] = value);
+    let width = stylePixels(style.width);
+    let height = stylePixels(style.height);
+    const max = stylePixels(style["max-width"]);
+    if (!width && !height && !max) return false;
+    if (!width && !height) {
+      width = style.width == "auto" ? null : img.getAttribute("width");
+      height = style.height == "auto" ? null : img.getAttribute("height");
+    }
+    if (max && (width === null ? !height : !(Number(width) <= max))) {
+      width = max;
+      height = null;
+    }
+    [
+      ["width", width],
+      ["height", height]
+    ].forEach(([name, value]) => {
+      if (value === null) img.removeAttribute(name);
+      else img.setAttribute(name, value);
+    });
+    const decls = parseStyle(img.getAttribute("style"));
+    if (decls) {
+      const rest = decls.filter(([prop]) => !SIZE_PROPS.includes(prop));
+      if (rest.length) img.setAttribute("style", formatStyle(rest));
+      else img.removeAttribute("style");
+    }
+    return true;
+  }
+  function sizePastedImages(html) {
+    const tpl = document.createElement("template");
+    tpl.innerHTML = html;
+    const sized = Array.from(tpl.content.querySelectorAll("img[style]")).filter(sizeFromStyle);
+    return sized.length ? tpl.innerHTML : html;
+  }
   function fieldValue(value) {
     return String(value == null ? "" : value).replace(/[\r\n]/g, "").trim();
   }
@@ -19847,9 +19888,11 @@ var DWEditor = (() => {
           }
           return pasteIntoEmptyBlock(view, slice2);
         },
-        transformPastedHTML(html) {
+        transformPastedHTML(source) {
+          const own = /data-pm-slice|data-dw-/.test(source);
+          const html = own ? source : sizePastedImages(source);
           if (!comment()) {
-            if (/data-pm-slice|data-dw-/.test(html)) return keepBareBreaks(html);
+            if (own) return keepBareBreaks(html);
             const imported = importPastedHTML(html);
             shaped = imported !== html;
             return keepBareBreaks(imported);
