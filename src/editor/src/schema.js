@@ -231,7 +231,7 @@ const BLOCK_CHILDREN =
 // A pasted <div align=...> holding only inline content is a line of aligned
 // text. Without a rule of its own, a plain <div> is dropped and its alignment
 // with it.
-function alignedDivAttrs(dom) {
+export function alignedDivAttrs(dom) {
     if (!ALIGNMENTS.includes((dom.getAttribute("align") || "").trim().toLowerCase()))
         return false;
     if (Array.from(dom.attributes).some((a) => a.name.indexOf("data-dw-") == 0)) return false;
