@@ -22,7 +22,7 @@ use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::Router;
-use dw_css_cleaner::{clean_stylesheet, resolve_urls, Profile, ProfileSet};
+use dw_css_cleaner::{clean_stylesheet, resolve_urls, Profile};
 use dw_fetch::{FetchError, Fetched, Fetcher, Limits, Url};
 use serde::Deserialize;
 
@@ -82,7 +82,7 @@ async fn stylesheet<O: Origin>(
     // Chosen before waiting on the origin, so a reload meanwhile changes nothing.
     let profiles = fetching.store.snapshot();
     let default = Some(profiles.default_stylesheet());
-    let profile = match select_profile(&profiles, &query, default, ProfileSet::get) {
+    let profile = match select_profile(&profiles, &query, default) {
         Ok(profile) => profile,
         Err(status) => return status.into_response(),
     };

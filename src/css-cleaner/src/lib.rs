@@ -1,8 +1,7 @@
 // src/css-cleaner/src/lib.rs
 //
 // Stylesheet and declaration list parsing and cleaning for dw-css-cleaner. The
-// fragment check, which parses nothing, is in fragment.rs, and the resolving of a
-// fetched stylesheet's URLs in resolve.rs. No I/O.
+// resolving of a fetched stylesheet's URLs is in resolve.rs. No I/O.
 //
 // Authors:
 //      Mark Smith <mark@dreamwidth.org>
@@ -13,7 +12,6 @@
 // the same terms as Perl itself. For a copy of the license, please reference
 // 'perldoc perlartistic' or 'perldoc perlgpl'.
 
-mod fragment;
 mod profile;
 mod resolve;
 
@@ -30,12 +28,7 @@ use lightningcss::stylesheet::{ParserOptions, StyleAttribute, StyleSheet};
 use lightningcss::targets::{Features, Targets};
 use lightningcss::traits::ToCss;
 
-pub use fragment::{
-    check as check_fragment, CheckError, Compat, Input, Rejection, FRAGMENT_ENGINE_REVISION,
-};
-pub use profile::{
-    is_profile_name, AtRule, FragmentProfile, Profile, ProfileError, ProfileSet, ENGINE_REVISION,
-};
+pub use profile::{is_profile_name, AtRule, Profile, ProfileError, ProfileSet, ENGINE_REVISION};
 pub use resolve::resolve_urls;
 
 #[derive(Debug)]

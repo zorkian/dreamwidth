@@ -1,9 +1,9 @@
 // src/css-cleaner/src/batch.rs
 //
-// POST /v1/css/batch: any number of stylesheets, style attribute values and
-// fragments cleaned or checked in one request, so that a page with many small
-// ones is not that many requests. Each item is answered as its own route would
-// answer it, and fails alone.
+// POST /v1/css/batch: any number of stylesheets and style attribute values
+// cleaned in one request, so that a page with many small ones is not that many
+// requests. Each item is answered as its own route would answer it, and fails
+// alone.
 //
 // Authors:
 //      Mark Smith <mark@dreamwidth.org>
@@ -25,21 +25,18 @@ use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
-use dw_css_cleaner::{
-    check_fragment, clean_declarations, clean_stylesheet, CheckError, CleanError, ProfileSet,
-};
+use dw_css_cleaner::{clean_declarations, clean_stylesheet, CleanError, ProfileSet};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::select_named;
 use crate::store::Store;
-use crate::{select_named, FRAGMENT_INPUTS};
 
 /// What an item asks for.
 #[derive(Clone, Copy)]
 enum Kind {
     Stylesheet,
     Declarations,
-    Fragment,
 }
 
 #[derive(Deserialize)]
@@ -68,12 +65,6 @@ struct Done {
     profile: String,
     revision: String,
     duration_seconds: f64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    input: Option<&'static str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    fragment_result: Option<&'static str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    reject_reason: Option<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -174,22 +165,12 @@ fn run(profiles: &ProfileSet, item: &Value) -> Result<Done, Fault> {
     let kind = match item.get("kind").and_then(Value::as_str) {
         Some("stylesheet") => Kind::Stylesheet,
         Some("declarations") => Kind::Declarations,
-        Some("fragment") => Kind::Fragment,
         _ => return Err(Fault(StatusCode::BAD_REQUEST, "invalid_kind")),
     };
     let name = match item.get("profile") {
         None => None,
         Some(Value::String(name)) => Some(name.as_str()),
         Some(_) => return Err(Fault(StatusCode::BAD_REQUEST, "invalid_profile")),
-    };
-    let input = match (kind, item.get("input")) {
-        (Kind::Fragment, None) => FRAGMENT_INPUTS[0],
-        (Kind::Fragment, Some(Value::String(wanted))) => FRAGMENT_INPUTS
-            .into_iter()
-            .find(|(known, _)| known == wanted)
-            .ok_or(Fault(StatusCode::BAD_REQUEST, "invalid_input"))?,
-        (_, None) => FRAGMENT_INPUTS[0],
-        _ => return Err(Fault(StatusCode::BAD_REQUEST, "invalid_input")),
     };
     // Canonical base64 only, so that there is one way to say each body.
     let source = match item.get("body_base64") {
@@ -199,56 +180,18 @@ fn run(profiles: &ProfileSet, item: &Value) -> Result<Done, Fault> {
         _ => return Err(Fault(StatusCode::BAD_REQUEST, "invalid_body")),
     };
 
-    match kind {
-        Kind::Stylesheet => {
-            let default = Some(profiles.default_stylesheet());
-            let profile = select_named(profiles, name, default, ProfileSet::get)
-                .map_err(|status| profile_fault(status, name))?;
-            let css = clean_stylesheet(&source, &profile).map_err(clean_fault)?;
-            Ok(cleaned(css, profile.name(), profile.revision()))
-        }
-        Kind::Declarations => {
-            let default = profiles.default_declarations();
-            let profile = select_named(profiles, name, default, ProfileSet::get)
-                .map_err(|status| profile_fault(status, name))?;
-            let css = clean_declarations(&source, &profile).map_err(clean_fault)?;
-            Ok(cleaned(css, profile.name(), profile.revision()))
-        }
-        Kind::Fragment => {
-            let default = profiles.default_fragment();
-            let profile = select_named(profiles, name, default, ProfileSet::get_fragment)
-                .map_err(|status| profile_fault(status, name))?;
-            let rejection = check_fragment(&source, profile.compat(), input.1).map_err(
-                |error| match error {
-                    CheckError::NotUtf8 => Fault(StatusCode::BAD_REQUEST, "not_utf8"),
-                    CheckError::UnusableEntity => {
-                        Fault(StatusCode::UNPROCESSABLE_ENTITY, "unusable_entity")
-                    }
-                },
-            )?;
-            let (body, fragment_result, reject_reason) = match rejection {
-                None => (source, "pass", None),
-                Some(rejection) => {
-                    let reason = rejection.reason();
-                    (
-                        rejection.into_diagnostic().into_bytes(),
-                        "reject",
-                        Some(reason),
-                    )
-                }
-            };
-            Ok(Done {
-                input: Some(input.0),
-                fragment_result: Some(fragment_result),
-                reject_reason,
-                ..finished(&body, profile.name(), profile.revision())
-            })
-        }
-    }
-}
-
-fn cleaned(css: String, profile: &str, revision: &str) -> Done {
-    finished(css.as_bytes(), profile, revision)
+    let default = match kind {
+        Kind::Stylesheet => Some(profiles.default_stylesheet()),
+        Kind::Declarations => profiles.default_declarations(),
+    };
+    let profile =
+        select_named(profiles, name, default).map_err(|status| profile_fault(status, name))?;
+    let clean = match kind {
+        Kind::Stylesheet => clean_stylesheet,
+        Kind::Declarations => clean_declarations,
+    };
+    let css = clean(&source, &profile).map_err(clean_fault)?;
+    Ok(finished(css.as_bytes(), profile.name(), profile.revision()))
 }
 
 /// A success, to which the item's ID and time are added when it is answered.
@@ -260,9 +203,6 @@ fn finished(body: &[u8], profile: &str, revision: &str) -> Done {
         profile: profile.to_string(),
         revision: revision.to_string(),
         duration_seconds: 0.0,
-        input: None,
-        fragment_result: None,
-        reject_reason: None,
     }
 }
 
@@ -289,22 +229,13 @@ mod tests {
     use super::*;
     use crate::store;
     use crate::tests::{post_to, two_profiles, ProfilesFile};
-    use crate::{
-        FRAGMENT_INPUT_HEADER, FRAGMENT_RESULT_HEADER, PROFILE_HEADER, REJECT_REASON_HEADER,
-        REVISION_HEADER,
-    };
+    use crate::{PROFILE_HEADER, REVISION_HEADER};
 
     fn profiles_json() -> String {
-        two_profiles(r#""https""#)
-            .replace(
-                r#""stylesheet": "one""#,
-                r#""stylesheet": "one", "declarations": "two", "fragment": "old""#,
-            )
-            .replace(
-                r#""profiles": {"#,
-                r#""profiles": {"old": {"fragment": {"compat": "lj"}},
-                    "strict": {"fragment": {"compat": "plain"}},"#,
-            )
+        two_profiles(r#""https""#).replace(
+            r#""stylesheet": "one""#,
+            r#""stylesheet": "one", "declarations": "two""#,
+        )
     }
 
     fn encode(body: impl AsRef<[u8]>) -> String {
@@ -355,15 +286,6 @@ mod tests {
                 "revision".into(),
                 headers[REVISION_HEADER].to_str().unwrap().into(),
             );
-            for (key, name) in [
-                ("input", FRAGMENT_INPUT_HEADER),
-                ("fragment_result", FRAGMENT_RESULT_HEADER),
-                ("reject_reason", REJECT_REASON_HEADER),
-            ] {
-                if let Some(value) = headers.get(name) {
-                    answer.insert(key.into(), value.to_str().unwrap().into());
-                }
-            }
         }
         Value::Object(answer)
     }
@@ -374,13 +296,7 @@ mod tests {
         answer.insert("status".into(), item["status"].clone());
         if item["status"] == 200 {
             answer.insert("body".into(), item["body_base64"].clone());
-            for key in [
-                "profile",
-                "revision",
-                "input",
-                "fragment_result",
-                "reject_reason",
-            ] {
+            for key in ["profile", "revision"] {
                 if let Some(value) = item.get(key) {
                     answer.insert(key.into(), value.clone());
                 }
@@ -393,8 +309,6 @@ mod tests {
     async fn answers_each_kind_as_its_own_route_does() {
         let file = ProfilesFile::new("batch-equivalent", &profiles_json());
         let (store, _) = store::open(file.0.clone()).unwrap();
-        let latin1: &[u8] = b"content: \"caf\xe9\"";
-        let accented = ".parent\u{e9} { margin: 0 }".as_bytes();
         let sheet = "@media screen { p { color: green; background: url(http://x/a.png) } }";
         let cases: Vec<(&str, &str, &str, &[u8])> = vec![
             ("stylesheet", "stylesheet", "", sheet.as_bytes()),
@@ -414,18 +328,6 @@ mod tests {
                 b"color: \xff",
             ),
             ("declarations", "declarations", "", b""),
-            ("fragment", "fragment", "", latin1),
-            (
-                "fragment",
-                "fragment",
-                "?profile=strict",
-                b"a { content: \"cookie\" }",
-            ),
-            ("fragment", "fragment", "?input=bytes", accented),
-            ("fragment", "fragment", "?input=characters", accented),
-            ("fragment", "fragment", "?input=characters", latin1),
-            ("fragment", "fragment", "", b"&#99999999999999999999;"),
-            ("fragment", "fragment", "", b"/* suspect CSS: low bytes */"),
         ];
 
         let mut items = Vec::new();
@@ -465,30 +367,15 @@ mod tests {
         bad_profile_type["profile"] = json!(5);
         let mut unknown = item("unknown", "stylesheet", "p {}");
         unknown["profile"] = json!("nowhere");
-        let mut wrong_kind = item("kind-of-profile", "stylesheet", "p {}");
-        wrong_kind["profile"] = json!("old");
         let mut spelling = item("spelling", "stylesheet", "p {}");
         spelling["profile"] = json!("One");
-        let mut bad_input = item("input", "fragment", "ccc");
-        bad_input["input"] = json!("utf-8");
-        let mut input_type = item("input-type", "fragment", "ccc");
-        input_type["input"] = json!(1);
-        let mut input_on_typed = item("typed-input", "stylesheet", "p {}");
-        input_on_typed["input"] = json!("bytes");
-        let mut characters = item("not-utf8", "fragment", b"\xff");
-        characters["input"] = json!("characters");
         let mut text = item("text", "stylesheet", "p {}");
         text["body_base64"] = json!("cCB7fQ");
         let items = json!([
             item("good-before", "stylesheet", "p { color: green }"),
             bad_profile_type,
             unknown,
-            wrong_kind,
             spelling,
-            bad_input,
-            input_type,
-            input_on_typed,
-            characters,
             {"id": "no-kind", "body_base64": ""},
             {"id": "other-kind", "kind": "fetch", "body_base64": ""},
             {"id": "kind-type", "kind": 1, "body_base64": ""},
@@ -514,12 +401,7 @@ mod tests {
         for (id, status, error) in [
             ("type", 400, "invalid_profile"),
             ("unknown", 404, "unknown_profile"),
-            ("kind-of-profile", 400, "invalid_profile"),
             ("spelling", 400, "invalid_profile"),
-            ("input", 400, "invalid_input"),
-            ("input-type", 400, "invalid_input"),
-            ("typed-input", 400, "invalid_input"),
-            ("not-utf8", 400, "not_utf8"),
             ("no-kind", 400, "invalid_kind"),
             ("other-kind", 400, "invalid_kind"),
             ("kind-type", 400, "invalid_kind"),
@@ -541,7 +423,7 @@ mod tests {
         assert_eq!(good["status"], 200);
         assert_eq!(good["profile"], "one");
         assert!(good["duration_seconds"].as_f64().unwrap() >= 0.0);
-        assert!(good.get("error").is_none() && good.get("input").is_none());
+        assert!(good.get("error").is_none());
         assert!(String::from_utf8(decoded(good)).unwrap().contains("green"));
         let after = by_id(&answer, "good-after");
         assert_eq!(after["status"], 200);
@@ -554,18 +436,10 @@ mod tests {
         let bare = two_profiles(r#""https""#);
         let file = ProfilesFile::new("batch-defaults", &bare);
         let (store, _) = store::open(file.0.clone()).unwrap();
-        let (_, answer) = batch(
-            &store,
-            json!([
-                item("d", "declarations", "color: green"),
-                item("f", "fragment", "ccc")
-            ]),
-        )
-        .await;
-        for id in ["d", "f"] {
-            assert_eq!(by_id(&answer, id)["status"], 400, "{id}");
-            assert_eq!(by_id(&answer, id)["error"], "profile_required", "{id}");
-        }
+        let items = json!([item("d", "declarations", "color: green")]);
+        let (_, answer) = batch(&store, items).await;
+        assert_eq!(by_id(&answer, "d")["status"], 400);
+        assert_eq!(by_id(&answer, "d")["error"], "profile_required");
     }
 
     #[tokio::test]

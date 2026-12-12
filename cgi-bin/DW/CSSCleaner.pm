@@ -71,14 +71,6 @@ my @REJECT_REASONS = (
     [ qr/^potential scripting: / => 'scripting' ],
 );
 
-# What core2's FriendsPage::print_stylesheets substitutes into
-# custom_colors_template, in its order, with made-up values.
-my @COLOR_TEMPLATE_VALUES = (
-    [ '%%foreground%%' => '#111111' ],
-    [ '%%background%%' => '#eeeeee' ],
-    [ '%%new%%'        => '.journal-example' ],
-);
-
 # Kept for the life of the process so connections are reused.
 my $ua;
 
@@ -134,52 +126,35 @@ sub _perl_tags {
 # same URL rewriting). Never dies: a failure is an outcome with ok false.
 #
 #   declarations - css is a declaration list, not a stylesheet
-#   fragment     - css gets the service's fragment check, which parses nothing
-#   fragment_input - whether Perl was given bytes or characters
 #   profile      - the service profile to ask for, instead of its default
 #   reply        - the service's reply, already had from a batch, instead of
 #                  calling it now
 sub rust_outcome {
     my ( $config, $css, $finish, %opts ) = @_;
     $finish //= \&_rewrite_urls;
-    my $clean =
-          $opts{fragment}     ? \&clean_fragment
-        : $opts{declarations} ? \&clean_declarations
-        :                       \&clean_stylesheet;
+    my $clean = $opts{declarations} ? \&clean_declarations : \&clean_stylesheet;
 
     # only the default stylesheet profile has a revision to expect
     my $expected =
-        $opts{declarations} || $opts{fragment} || defined $opts{profile}
-        ? undef
-        : expected_revision($config);
+        $opts{declarations} || defined $opts{profile} ? undef : expected_revision($config);
     my %got     = ( expected_revision => $expected );
     my $outcome = eval {
-        my $reply = $opts{reply} // $clean->(
-            $config->{rust_url}, $css,
-            profile => $opts{profile},
-            input   => $opts{fragment_input}
-        );
+        my $reply = $opts{reply}
+            // $clean->( $config->{rust_url}, $css, profile => $opts{profile} );
         @got{qw( status revision profile )} = @$reply{qw( status revision profile )};
 
         return { %got, ok => 0, error => $reply->{error}, tags => ['rust_result:error'] }
             if defined $reply->{error};
 
-        my @tags;
-        if ( $opts{fragment} ) {
-            @tags = ("rust_result:$reply->{result}");
-            push @tags, "rust_reject_reason:$reply->{reason}" if defined $reply->{reason};
-        }
-        else {
-            @tags = ( 'rust_result:' . ( length $reply->{body} ? 'nonempty' : 'empty' ) );
-            push @tags,
-                'rust_revision:' . ( $reply->{revision} eq $expected ? 'expected' : 'unexpected' )
-                if defined $expected;
-        }
+        my @tags = ( 'rust_result:' . ( length $reply->{body} ? 'nonempty' : 'empty' ) );
+        push @tags,
+            'rust_revision:' . ( $reply->{revision} eq $expected ? 'expected' : 'unexpected' )
+            if defined $expected;
 
         return {
             %got,
             ok           => 1,
-            body         => $finish->( $reply->{body}, $reply->{result} ),
+            body         => $finish->( $reply->{body} ),
             content_type => $CONTENT_TYPE{rust},
             tags         => \@tags,
         };
@@ -197,8 +172,8 @@ sub _rewrite_urls {
     return $css;
 }
 
-# Cleans one stylesheet, declaration list or other CSS value with the caller's
-# Perl cleaner and returns that, which is all that happens without an enabled "css"
+# Cleans one stylesheet or declaration list with the caller's Perl cleaner and
+# returns that, which is all that happens without an enabled "css"
 # rollout. When the rollout samples the call, the service is also given the same
 # input and the two results are compared. The service never answers here,
 # whatever rust_primary_pct says.
@@ -214,13 +189,6 @@ sub _rewrite_urls {
 #   declarations - css is a declaration list, as in a style attribute
 #   rewrite_urls - the caller runs css_cleaner_transform on cleaned CSS
 #   precleaned   - css can contain output of an earlier Perl cleaning pass
-#   color_template - css is a custom_colors_template. What is returned is still
-#                  the cleaned template; only the comparison fills it in.
-#   fragment     - also compare this cleaning with the service's fragment check,
-#                  on css as it is, under the name "<operation>_fragment". It is
-#                  sampled on its own and the Perl cleaner still runs once. Unless
-#                  the rollout's profiles name one, a cleaner which is not
-#                  LJ::CSS::Cleaner asks for the "fragment-plain" profile.
 sub clean_inline {
     my ( $operation, $css, $cleaner, %opts ) = @_;
 
@@ -239,32 +207,19 @@ sub clean_inline {
     return $perl->() unless ref $config eq 'HASH' && $config->{enabled};
     return $perl->() if !$held && _timer_pending();
 
-    # what this one cleaning is compared as, with the options that differ
-    my @comparisons = ( { operation => $operation } );
-    if ( $opts{fragment} ) {
-        my %fragment = ( fragment => 1, declarations => 0, color_template => 0 );
-
-        # the service's default fragment profile matches LJ::CSS::Cleaner
-        $fragment{default_profile} = 'fragment-plain'
-            unless $cleaner->isa('LJ::CSS::Cleaner');
-        push @comparisons, { operation => "${operation}_fragment", opts => \%fragment };
-    }
-    my %shared = %opts;
-    delete $shared{fragment};
-
     # No eval here: it could swallow the die of a time limit which is running.
     if ($held) {
-        $_->{sampled} = DW::ServiceRollout::sample_shadow($config) for @comparisons;
-        my $keep    = grep { $_->{sampled} } @comparisons;
+        my $sampled = DW::ServiceRollout::sample_shadow($config);
         my $started = clock_gettime(CLOCK_MONOTONIC);
         my $output  = $perl->();
         push @{ $held->{calls} },
             {
-            comparisons => \@comparisons,
-            css         => $keep ? $css : undef,
-            output      => $keep ? $output : undef,
-            tags        => $tags,
-            opts => { %shared, primary_seconds => clock_gettime(CLOCK_MONOTONIC) - $started },
+            operation => $operation,
+            sampled   => $sampled,
+            css       => $sampled ? $css : undef,
+            output    => $sampled ? $output : undef,
+            tags      => $tags,
+            opts      => { %opts, primary_seconds => clock_gettime(CLOCK_MONOTONIC) - $started },
             };
         return $output;
     }
@@ -274,8 +229,8 @@ sub clean_inline {
         # s2_run looks at its own $@ after end_css has run
         local ( $@, $!, $? );
 
-        # Time just the original cleaning and hook, before preparing either
-        # comparison. Both observations use this duration and outcome.
+        # Time just the original cleaning and hook, before preparing the
+        # comparison.
         my $started = clock_gettime(CLOCK_MONOTONIC);
         $ran        = eval { $output = $perl->(); 1 };
         $perl_error = $@ unless $ran;
@@ -285,18 +240,11 @@ sub clean_inline {
             return { ok => 1, body => $output, tags => $tags };
         };
 
-        for my $comparison (@comparisons) {
-            my $name     = $comparison->{operation};
-            my $shadowed = eval {
-                _shadow(
-                    $name, $css, $control, %shared,
-                    %{ $comparison->{opts} || {} },
-                    primary_seconds => $seconds
-                );
-                1;
-            };
-            $log->warn("$name: comparison not run: $@") if $ran && !$shadowed;
-        }
+        my $shadowed = eval {
+            _shadow( $operation, $css, $control, %opts, primary_seconds => $seconds );
+            1;
+        };
+        $log->warn("$operation: comparison not run: $@") if $ran && !$shadowed;
     }
 
     # the Perl cleaner's own failures are still the caller's
@@ -361,32 +309,22 @@ sub _compare_held {
 
     my $config = $LJ::SERVICE_ROLLOUT{css};
     my @items;
-    my @jobs;
     for my $call (@$calls) {
-        for my $comparison ( @{ $call->{comparisons} } ) {
-            my %opts = ( %{ $call->{opts} }, %{ $comparison->{opts} || {} } );
-            my $job  = { call => $call, comparison => $comparison, opts => \%opts };
-            push @jobs, $job;
-            next unless $comparison->{sampled};
+        next unless $call->{sampled};
 
-            # an item which can't be made is incomplete, never a request of its own
-            my $made = eval {
-                my $item = {
-                    id   => '' . ( @items + 1 ),
-                    kind => $opts{fragment} ? 'fragment'
-                    : $opts{declarations} ? 'declarations'
-                    : 'stylesheet',
-                    profile => _comparison_profile( $config, $comparison->{operation}, %opts ),
-                    body    => _service_input( $call->{css}, %opts ),
-                };
-                $item->{input} = utf8::is_utf8( $call->{css} ) ? 'characters' : 'bytes'
-                    if $opts{fragment};
-                push @items, $item;
-                $job->{item} = $item;
-                1;
+        # an item which can't be made is incomplete, never a request of its own
+        my $made = eval {
+            my $item = {
+                id      => '' . ( @items + 1 ),
+                kind    => $call->{opts}{declarations} ? 'declarations' : 'stylesheet',
+                profile => _comparison_profile( $config, $call->{operation} ),
+                body    => _bytes( $call->{css} ),
             };
-            $job->{error} = "batch item not made: $@" unless $made;
-        }
+            push @items, $item;
+            $call->{item} = $item;
+            1;
+        };
+        $call->{error} = "batch item not made: $@" unless $made;
     }
 
     my ( $replies, $transport_seconds ) =
@@ -394,30 +332,28 @@ sub _compare_held {
         ? _batch( $config->{rust_url}, \@items )
         : ( {}, 0 );
 
-    for my $job (@jobs) {
-        my ( $call, $comparison ) = @$job{qw( call comparison )};
-        my $name = $comparison->{operation};
+    for my $call (@$calls) {
+        my $name = $call->{operation};
 
         # the Perl cleaner already ran; hand back what it made then
         my $control = sub {
             return { ok => 1, body => $call->{output}, tags => $call->{tags} };
         };
         my %batched;
-        if ( $comparison->{sampled} ) {
-            my $reply = $job->{item} && $replies->{ $job->{item}{id} };
-            $reply ||= { error => $job->{error} // 'no batch reply' };
+        if ( $call->{sampled} ) {
+            my $reply = $call->{item} && $replies->{ $call->{item}{id} };
+            $reply ||= { error => $call->{error} // 'no batch reply' };
             %batched = (
                 rust_reply     => $reply,
-                prepared_input => $job->{item} ? $job->{item}{body} : undef,
                 shadow_seconds => $reply->{duration_seconds}
-                    // ( $job->{item} ? $transport_seconds : 0 ),
+                    // ( $call->{item} ? $transport_seconds : 0 ),
             );
         }
 
         my $shadowed = eval {
             _shadow(
-                $name, $call->{css}, $control, %{ $job->{opts} },
-                sampled => $comparison->{sampled},
+                $name, $call->{css}, $control, %{ $call->{opts} },
+                sampled => $call->{sampled},
                 %batched
             );
             1;
@@ -441,48 +377,31 @@ sub _shadow {
 
     my $rollout = DW::ServiceRollout->new( $operation, 'css' ) or return;
 
-    my $profile = _comparison_profile( $rollout->config, $operation, %opts );
+    my $profile = _comparison_profile( $rollout->config, $operation );
     my $sampled = $opts{sampled} // DW::ServiceRollout::sample_shadow( $rollout->config );
 
-    # A color template is not a stylesheet until it is filled in. Perl's side is
-    # its cleaned template filled in; the service cleans the template as written,
-    # filled in first.
     my $input;
     if ($sampled) {
-        $input = $opts{prepared_input} // _service_input( $css, %opts );
+        $input = _bytes($css);
         my $perl = $control;
         $control = sub {
             my $outcome = $perl->();
-            my $body    = $outcome->{body};
-            $body = _fill_color_template($body) if $opts{color_template};
-            $outcome->{body} = _bytes($body);
+            $outcome->{body} = _bytes( $outcome->{body} );
             return $outcome;
         };
     }
 
     my $rust = sub {
-        my $characters = utf8::is_utf8($css);
-        my $finish     = sub {
-            my ( $body, $fragment_result ) = @_;
-
-            # A rejection is a UTF-8 diagnostic even if the input was bytes.
-            if ( $opts{fragment} ) {
-                if ( $characters || $fragment_result eq 'reject' ) {
-                    die "invalid UTF-8 in fragment response\n" unless utf8::decode($body);
-                }
-            }
-            elsif ($characters) {
-                $body = Encode::decode( 'UTF-8', $body );
-            }
+        my $finish = sub {
+            my ($body) = @_;
+            $body = Encode::decode( 'UTF-8', $body ) if utf8::is_utf8($css);
             return _bytes( $opts{rewrite_urls} ? _rewrite_urls($body) : $body );
         };
         my $outcome = rust_outcome(
             $rollout->config, $input, $finish,
-            declarations   => $opts{declarations},
-            fragment       => $opts{fragment},
-            fragment_input => $characters ? 'characters' : 'bytes',
-            profile        => $profile,
-            reply          => $opts{rust_reply}
+            declarations => $opts{declarations},
+            profile      => $profile,
+            reply        => $opts{rust_reply}
         );
 
         # nothing is served over HTTP here
@@ -504,20 +423,9 @@ sub _shadow {
                 rust            => $rust,
                 discrepancy_log => $rollout->config->{discrepancy_log},
             );
-            $record->{kind} =
-                  $opts{fragment}     ? 'fragment'
-                : $opts{declarations} ? 'declarations'
-                :                       'stylesheet';
+            $record->{kind}              = $opts{declarations} ? 'declarations' : 'stylesheet';
             $record->{requested_profile} = $profile if defined $profile;
-
-            # Perl's rules for spaces, words and case depend on this
-            $record->{input_was_characters} = utf8::is_utf8($css) ? 1 : 0 if $opts{fragment};
             $record->{input_may_include_perl_cleaned_css} = 1 if $opts{precleaned};
-            if ( $opts{color_template} ) {
-                $record->{expanded_template} = 1;
-                $record->{expansion}         = { map { @$_ } @COLOR_TEMPLATE_VALUES };
-                $record->{input_base64}      = encode_base64( _bytes($css), '' );
-            }
             return $record;
         },
     );
@@ -527,24 +435,8 @@ sub _shadow {
 
 # The profile a comparison asks the service for, if it names one.
 sub _comparison_profile {
-    my ( $config, $operation, %opts ) = @_;
-    return ( $config->{profiles} || {} )->{$operation} // $opts{default_profile};
-}
-
-# What the service is given for $css: bytes, with a color template filled in.
-sub _service_input {
-    my ( $css, %opts ) = @_;
-    return _bytes( $opts{color_template} ? _fill_color_template($css) : $css );
-}
-
-# A copy of a color template with every placeholder replaced, wherever it is.
-sub _fill_color_template {
-    my ($css) = @_;
-    for (@COLOR_TEMPLATE_VALUES) {
-        my ( $placeholder, $value ) = @$_;
-        $css =~ s/\Q$placeholder\E/$value/g;
-    }
-    return $css;
+    my ( $config, $operation ) = @_;
+    return ( $config->{profiles} || {} )->{$operation};
 }
 
 # A copy of a string as bytes: characters are encoded as UTF-8, and a string
@@ -555,16 +447,12 @@ sub _bytes {
     return $string;
 }
 
-# These send a stylesheet, a declaration list or any piece of CSS, as bytes, to
-# the service at $url. They return a hashref with the bytes it answered with
-# (possibly empty) in body, the service's policy revision and the name of the
-# profile it says it used, or with error set if there is no usable response. With
-# profile => $name the service is asked for that profile, and a response which
-# does not say it used it is not usable.
-#
-# A stylesheet and a declaration list come back cleaned, as UTF-8. A fragment
-# comes back with result "pass" and the bytes sent, or result "reject", a reason
-# and the comment which replaces them.
+# These send a stylesheet or a declaration list, as bytes, to the service at $url.
+# They return a hashref with the cleaned UTF-8 bytes (possibly empty) in body, the
+# service's policy revision and the name of the profile it says it used, or with
+# error set if there is no usable response. With profile => $name the service is
+# asked for that profile, and a response which does not say it used it is not
+# usable.
 sub clean_stylesheet {
     my ( $url, $css, %opts ) = @_;
     return _clean( $url, 'stylesheet', $css, $opts{profile} );
@@ -575,46 +463,24 @@ sub clean_declarations {
     return _clean( $url, 'declarations', $css, $opts{profile} );
 }
 
-sub clean_fragment {
-    my ( $url, $css, %opts ) = @_;
-    return _clean( $url, 'fragment', $css, $opts{profile}, $opts{input} // 'bytes' );
-}
-
-# What a fragment response says was done, or nothing if it does not say it in a
-# form this knows. The reasons are the ones Perl's rejections are counted under.
-sub _fragment_verdict {
-    my ($res)  = @_;
-    my $result = $res->header('X-DW-CSS-Fragment-Result') // '';
-    my $reason = $res->header('X-DW-CSS-Reject-Reason');
-
-    return ( result => 'pass' ) if $result eq 'pass' && !defined $reason;
-    return ( result => 'reject', reason => $reason )
-        if $result eq 'reject' && defined $reason && grep { $_->[1] eq $reason } @REJECT_REASONS;
-    return;
-}
-
 sub _clean {
-    my ( $url, $kind, $css, $wanted, $input ) = @_;
+    my ( $url, $kind, $css, $wanted ) = @_;
 
     ( my $base = $url // '' ) =~ s!/+$!!;
-    my $fragment = $kind eq 'fragment';
-    my @params;
-    push @params, 'profile=' . uri_escape_utf8($wanted) if defined $wanted;
-    push @params, 'input=' . uri_escape_utf8($input)    if $fragment;
-    my $query = @params ? '?' . join( '&', @params ) : '';
+    my $query = defined $wanted ? '?profile=' . uri_escape_utf8($wanted) : '';
 
     _user_agent();
 
     my $res = eval {
         my $req = HTTP::Request->new(
             POST => "$base/v1/css/$kind$query",
-            [ 'Content-Type' => $fragment ? 'application/octet-stream' : 'text/css' ], $css
+            [ 'Content-Type' => 'text/css' ], $css
         );
         _request_with_deadline($req);
     };
     my $error = $@;
 
-    my ( $problem, %verdict );
+    my $problem;
     if ( !$res ) {
         $problem = $error || 'no response';
     }
@@ -624,12 +490,8 @@ sub _clean {
     elsif ( $res->code != 200 ) {
         $problem = $res->status_line;
     }
-    elsif (
-          $fragment
-        ? $res->content_type ne 'application/octet-stream'
-        : $res->content_type ne 'text/css'
-        || uc( $res->content_type_charset // '' ) ne 'UTF-8'
-        )
+    elsif ( $res->content_type ne 'text/css'
+        || uc( $res->content_type_charset // '' ) ne 'UTF-8' )
     {
         $problem = 'unexpected content type';
     }
@@ -641,12 +503,6 @@ sub _clean {
     }
     elsif ( defined $res->content_length && $res->content_length != length $res->content ) {
         $problem = 'incomplete body';
-    }
-    elsif ( $fragment && !( %verdict = _fragment_verdict($res) ) ) {
-        $problem = 'no fragment result';
-    }
-    elsif ( $fragment && ( $res->header('X-DW-CSS-Fragment-Input') // '' ) ne $input ) {
-        $problem = 'unexpected fragment input mode';
     }
 
     # when it can't connect, LWP makes up a response of its own
@@ -669,7 +525,7 @@ sub _clean {
         return { %said, error => $problem, status => $status };
     }
 
-    return { %said, %verdict, body => $res->content, status => $status };
+    return { %said, body => $res->content, status => $status };
 }
 
 # The agent for the service, with the deadline for one exchange.
@@ -686,11 +542,10 @@ sub _user_agent {
     return $ua;
 }
 
-# Sends every item, each a hashref of id, kind, profile (if any), body and, for a
-# fragment, input, to the service's batch route in one request, with the one
-# deadline for all of them. Returns a hashref of replies by id, each shaped like
-# what clean_stylesheet, clean_declarations and clean_fragment return and also
-# holding the service's own duration_seconds when it said, and the seconds the
+# Sends every item, each a hashref of id, kind, profile (if any) and body, to the
+# service's batch route in one request, with the one deadline for all of them.
+# Returns a hashref of replies by id, each shaped like what clean_stylesheet and
+# clean_declarations return and also holding the service's own duration_seconds when it said, and the seconds the
 # exchange took. Never dies, and never sends a second request: a failure of the
 # exchange, or of an item, is an error in the replies concerned.
 #
@@ -744,7 +599,6 @@ sub _exchange_batch {
                         kind        => $_->{kind},
                         body_base64 => encode_base64( $_->{body}, '' ),
                         defined $_->{profile} ? ( profile => $_->{profile} ) : (),
-                        defined $_->{input}   ? ( input   => $_->{input} )   : (),
                     }
                 } @$items
             ]
@@ -853,31 +707,7 @@ sub _batch_reply {
         unless exists $said{profile}
         && ( !defined $sent->{profile} || $said{profile} eq $sent->{profile} );
 
-    my @fields = qw( input fragment_result reject_reason );
-    my %verdict;
-    if ( $sent->{kind} eq 'fragment' ) {
-        my ( $input, $result, $reason ) = @$item{@fields};
-        return $bad->('unexpected fragment input mode')
-            unless defined $input && !ref $input && $input eq $sent->{input};
-        return $bad->('no fragment result') unless defined $result && !ref $result;
-        return $bad->('no fragment result') if defined $reason     && ref $reason;
-        if ( $result eq 'pass' && !defined $reason ) {
-            %verdict = ( result => 'pass' );
-        }
-        elsif ( $result eq 'reject' && defined $reason && grep { $_->[1] eq $reason }
-            @REJECT_REASONS )
-        {
-            %verdict = ( result => 'reject', reason => $reason );
-        }
-        else {
-            return $bad->('no fragment result');
-        }
-    }
-    elsif ( grep { exists $item->{$_} } @fields ) {
-        return $bad->('invalid batch item: fragment fields on a typed item');
-    }
-
-    return ( %said, %verdict, body => $body );
+    return ( %said, body => $body );
 }
 
 # LWP's timeout only limits inactivity, so a slow trickle needs a timer. Any

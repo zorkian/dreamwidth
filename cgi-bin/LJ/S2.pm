@@ -983,22 +983,20 @@ sub escape_prop_value {
             LJ::CleanHTML::clean_event( \$_[0] );
             $_[0] =~ s!\n!<br />!g if defined $_[0] && $mode eq 'html';
         }
+        elsif ( $mode eq 'css' && $name eq 'custom_css' ) {
+            $_[0] = DW::CSSCleaner::clean_inline(
+                'css_s2_custom_css', $_[0], $css_c,
+                rewrite_urls => 1,
+                precleaned   => $precleaned
+            );
+        }
         elsif ( $mode eq 'css' ) {
 
-            # Property names can come from users' layouts, so only these fixed
-            # operation names reach metrics.
-            my $template = $name eq 'custom_colors_template';
-            my $operation =
-                  $template             ? 'css_s2_color_template'
-                : $name eq 'custom_css' ? 'css_s2_custom_css'
-                :                         'css_s2_property';
-            $_[0] = DW::CSSCleaner::clean_inline(
-                $operation, $_[0], $css_c,
-                rewrite_urls   => 1,
-                color_template => $template,
-                precleaned     => $precleaned,
-                fragment       => 1
-            );
+            # Other css properties need not be whole stylesheets, so they are not
+            # compared here. end_css compares the stylesheets they are printed in.
+            my $clean = $css_c->clean( $_[0] );
+            LJ::Hooks::run_hook( 'css_cleaner_transform', \$clean );
+            $_[0] = $clean;
         }
         elsif ( $mode eq 'css-attrib' ) {
             if ( $_[0] =~ /[\{\}]/ ) {
@@ -1010,8 +1008,7 @@ sub escape_prop_value {
             $_[0] = DW::CSSCleaner::clean_inline(
                 'css_s2_attrib', $_[0], $css_c,
                 declarations => 1,
-                precleaned   => $precleaned,
-                fragment     => 1
+                precleaned   => $precleaned
             );
         }
         elsif ( defined $_[0] ) {    # plain
@@ -2901,8 +2898,7 @@ sub end_css {
     my $clean = DW::CSSCleaner::clean_inline(
         'css_s2_final_buffer', $css, LJ::CSS::Cleaner->new,
         rewrite_urls => 1,
-        precleaned   => 1,
-        fragment     => 1
+        precleaned   => 1
     );
 
     $sc->{_start_css_pout}->( "/* Cleaned CSS: */\n" . $clean . "\n" );

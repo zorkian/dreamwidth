@@ -1,8 +1,7 @@
 // src/css-cleaner/src/profile.rs
 //
 // Named cleaning profiles: the JSON schema, its validation, the revision of each
-// profile and the choices it makes. A profile holds either the rules for parsed
-// CSS (stylesheets and declaration lists) or a choice of fragment check. No I/O.
+// profile and the choices it makes for stylesheets and declaration lists. No I/O.
 //
 // Authors:
 //      Mark Smith <mark@dreamwidth.org>
@@ -19,16 +18,13 @@ use std::sync::Arc;
 
 use lightningcss::properties::custom::CustomPropertyName;
 use lightningcss::properties::PropertyId;
-use serde::de::{value::MapAccessDeserializer, Error, MapAccess, Visitor};
+use serde::de::{Error, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::fragment::{Compat, FRAGMENT_ENGINE_REVISION};
-
 /// Identifies what this build does with a given set of rules. Change it whenever
 /// the filtering code, the pinned Lightning CSS version or the patch to it (`dw.N`)
-/// changes. It is part of every such profile's revision; fragment profiles have
-/// FRAGMENT_ENGINE_REVISION instead.
+/// changes. It is part of every profile's revision.
 pub const ENGINE_REVISION: &str = "css-3+lightningcss-1.0.0-alpha.72+dw.3";
 
 const SCHEMA: u32 = 1;
@@ -73,9 +69,7 @@ impl std::error::Error for ProfileError {}
 pub struct ProfileSet {
     default_stylesheet: Arc<Profile>,
     default_declarations: Option<Arc<Profile>>,
-    default_fragment: Option<Arc<FragmentProfile>>,
     profiles: BTreeMap<String, Arc<Profile>>,
-    fragments: BTreeMap<String, Arc<FragmentProfile>>,
 }
 
 impl ProfileSet {
@@ -89,7 +83,6 @@ impl ProfileSet {
         }
 
         let mut profiles = BTreeMap::new();
-        let mut fragments = BTreeMap::new();
         for (name, entry) in file.profiles {
             if !is_profile_name(&name) {
                 return Err(ProfileError(format!(
@@ -97,37 +90,23 @@ impl ProfileSet {
                 )));
             }
             let in_profile = |why| ProfileError(format!("profile {name:?}: {why}"));
-            match entry.kind().map_err(in_profile)? {
-                Kind::Parsed(rules) => {
-                    let profile = Profile::new(&name, rules).map_err(in_profile)?;
-                    profiles.insert(name, Arc::new(profile));
-                }
-                Kind::Fragment(rules) => {
-                    let profile = FragmentProfile::new(&name, rules).map_err(in_profile)?;
-                    fragments.insert(name, Arc::new(profile));
-                }
-            }
+            let rules = entry.rules().map_err(in_profile)?;
+            let profile = Profile::new(&name, rules).map_err(in_profile)?;
+            profiles.insert(name, Arc::new(profile));
         }
 
-        let parsed = |key, name| default_profile(key, name, &profiles, &fragments);
-        let default_stylesheet = parsed("stylesheet", file.defaults.stylesheet)?;
+        let default = |key, name| default_profile(key, name, &profiles);
+        let default_stylesheet = default("stylesheet", file.defaults.stylesheet)?;
         let default_declarations = file
             .defaults
             .declarations
-            .map(|name| parsed("declarations", name))
-            .transpose()?;
-        let default_fragment = file
-            .defaults
-            .fragment
-            .map(|name| default_profile("fragment", name, &fragments, &profiles))
+            .map(|name| default("declarations", name))
             .transpose()?;
 
         Ok(ProfileSet {
             default_stylesheet,
             default_declarations,
-            default_fragment,
             profiles,
-            fragments,
         })
     }
 
@@ -139,48 +118,26 @@ impl ProfileSet {
         self.default_declarations.as_ref()
     }
 
-    pub fn default_fragment(&self) -> Option<&Arc<FragmentProfile>> {
-        self.default_fragment.as_ref()
-    }
-
     /// A profile for stylesheets and declaration lists.
     pub fn get(&self, name: &str) -> Option<&Arc<Profile>> {
         self.profiles.get(name)
     }
 
-    pub fn get_fragment(&self, name: &str) -> Option<&Arc<FragmentProfile>> {
-        self.fragments.get(name)
-    }
-
-    /// Whether any profile, of either kind, has the name.
-    pub fn contains(&self, name: &str) -> bool {
-        self.profiles.contains_key(name) || self.fragments.contains_key(name)
-    }
-
     pub fn iter(&self) -> impl Iterator<Item = &Arc<Profile>> {
         self.profiles.values()
     }
-
-    pub fn fragments(&self) -> impl Iterator<Item = &Arc<FragmentProfile>> {
-        self.fragments.values()
-    }
 }
 
-/// The profile a default names, which must be of the kind its route uses.
-fn default_profile<T, Other>(
+/// The profile a default names.
+fn default_profile(
     key: &str,
     name: String,
-    wanted: &BTreeMap<String, Arc<T>>,
-    other: &BTreeMap<String, Arc<Other>>,
-) -> Result<Arc<T>, ProfileError> {
-    wanted.get(&name).cloned().ok_or_else(|| {
-        let why = if other.contains_key(&name) {
-            "a profile of the wrong kind"
-        } else {
-            "no profile"
-        };
-        ProfileError(format!("defaults.{key} names {why}: {name:?}"))
-    })
+    profiles: &BTreeMap<String, Arc<Profile>>,
+) -> Result<Arc<Profile>, ProfileError> {
+    profiles
+        .get(&name)
+        .cloned()
+        .ok_or_else(|| ProfileError(format!("defaults.{key} names no profile: {name:?}")))
 }
 
 /// Lowercase ASCII slugs, which are also safe to send as an HTTP header value.
@@ -234,8 +191,6 @@ struct Defaults {
     stylesheet: String,
     #[serde(default, deserialize_with = "read_present")]
     declarations: Option<String>,
-    #[serde(default, deserialize_with = "read_present")]
-    fragment: Option<String>,
 }
 
 /// An optional field may be left out, but not be `null`.
@@ -245,7 +200,7 @@ fn read_present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
     T::deserialize(input).map(Some)
 }
 
-/// One profile as written. Which fields it has says what kind it is.
+/// One profile as written.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Entry {
@@ -255,28 +210,15 @@ struct Entry {
     urls: Option<Urls>,
     #[serde(default, deserialize_with = "read_present")]
     properties: Option<PropertyLists>,
-    #[serde(default, deserialize_with = "read_fragment")]
-    fragment: Option<FragmentRules>,
-}
-
-enum Kind {
-    Parsed(Rules),
-    Fragment(FragmentRules),
 }
 
 impl Entry {
-    fn kind(self) -> Result<Kind, String> {
-        if let Some(fragment) = self.fragment {
-            if self.at_rules.is_some() || self.urls.is_some() || self.properties.is_some() {
-                return Err("a fragment profile takes no at_rules, urls or properties".into());
-            }
-            return Ok(Kind::Fragment(fragment));
-        }
-        Ok(Kind::Parsed(Rules {
+    fn rules(self) -> Result<Rules, String> {
+        Ok(Rules {
             at_rules: self.at_rules.ok_or("missing field `at_rules`")?,
             urls: self.urls.ok_or("missing field `urls`")?,
             properties: self.properties.unwrap_or_default(),
-        }))
+        })
     }
 }
 
@@ -288,32 +230,6 @@ struct Rules {
     at_rules: BTreeSet<AtRule>,
     urls: Urls,
     properties: PropertyLists,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct FragmentRules {
-    compat: Compat,
-}
-
-// Serde's struct deserializer also accepts positional arrays. Require an
-// object here, while keeping the struct's duplicate and unknown field checks.
-fn read_fragment<'de, D: Deserializer<'de>>(input: D) -> Result<Option<FragmentRules>, D::Error> {
-    struct FragmentObject;
-
-    impl<'de> Visitor<'de> for FragmentObject {
-        type Value = FragmentRules;
-
-        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str("a fragment settings object")
-        }
-
-        fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<Self::Value, M::Error> {
-            FragmentRules::deserialize(MapAccessDeserializer::new(map))
-        }
-    }
-
-    input.deserialize_map(FragmentObject).map(Some)
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -430,41 +346,6 @@ impl Profile {
                         .is_none_or(|list| sets.is_disjoint(&list.longhands))
             }
         }
-    }
-}
-
-/// A profile for the fragment check.
-#[derive(Debug)]
-pub struct FragmentProfile {
-    name: String,
-    revision: String,
-    compat: Compat,
-}
-
-impl FragmentProfile {
-    fn new(name: &str, fragment: FragmentRules) -> Result<Self, String> {
-        let compat = fragment.compat;
-        // Hashed in the shape it is written in.
-        let rules = BTreeMap::from([("fragment", fragment)]);
-        Ok(FragmentProfile {
-            name: name.to_string(),
-            revision: revision_of(FRAGMENT_ENGINE_REVISION, name, &rules)?,
-            compat,
-        })
-    }
-
-    pub fn name(&self) -> &str {
-        &self.name
-    }
-
-    /// Changes with the fragment engine, the profile's name or its rules, and
-    /// with nothing else in the file.
-    pub fn revision(&self) -> &str {
-        &self.revision
-    }
-
-    pub fn compat(&self) -> Compat {
-        self.compat
     }
 }
 

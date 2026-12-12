@@ -27,8 +27,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::Router;
 use dw_css_cleaner::{
-    check_fragment, clean_declarations, clean_stylesheet, is_profile_name, CheckError, CleanError,
-    Input, Profile, ProfileSet, ENGINE_REVISION,
+    clean_declarations, clean_stylesheet, is_profile_name, CleanError, Profile, ProfileSet,
+    ENGINE_REVISION,
 };
 use dw_fetch::Fetcher;
 
@@ -43,13 +43,6 @@ const DEFAULT_PROFILES: &str = "css-cleaner/profiles.json";
 const REVISION_HEADER: &str = "x-dw-css-policy-revision";
 const PROFILE_HEADER: &str = "x-dw-css-profile";
 const PROFILE_REVISION_HEADER: &str = "x-dw-css-profile-revision";
-const FRAGMENT_RESULT_HEADER: &str = "x-dw-css-fragment-result";
-const REJECT_REASON_HEADER: &str = "x-dw-css-reject-reason";
-const FRAGMENT_INPUT_HEADER: &str = "x-dw-css-fragment-input";
-/// What a fragment request's `input` may say, first the one meant if it says nothing.
-const FRAGMENT_INPUTS: [(&str, Input); 2] =
-    [("bytes", Input::Bytes), ("characters", Input::Characters)];
-
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let path = std::env::var_os(PROFILES_VARIABLE)
@@ -78,7 +71,6 @@ fn router(store: Arc<Store>, origin: impl Origin) -> Router {
     Router::new()
         .route("/v1/css/stylesheet", post(stylesheet))
         .route("/v1/css/declarations", post(declarations))
-        .route("/v1/css/fragment", post(fragment))
         .route("/v1/css/batch", post(batch::route))
         .with_state(store)
         .merge(fetching)
@@ -87,52 +79,32 @@ fn router(store: Arc<Store>, origin: impl Origin) -> Router {
 }
 
 /// The profile the query asks for, or the route's configured default. A request
-/// which names none, where there is no default, is incomplete, and one which
-/// names a profile of the other kind (not among those `find` looks in) is wrong.
-fn select_profile<T>(
+/// which names none, where there is no default, is incomplete.
+fn select_profile(
     profiles: &ProfileSet,
     query: &[(String, String)],
-    default: Option<&Arc<T>>,
-    find: for<'a> fn(&'a ProfileSet, &str) -> Option<&'a Arc<T>>,
-) -> Result<Arc<T>, StatusCode> {
+    default: Option<&Arc<Profile>>,
+) -> Result<Arc<Profile>, StatusCode> {
     let mut named = query.iter().filter(|(key, _)| key == "profile");
     match (named.next(), named.next()) {
-        (None, _) => select_named(profiles, None, default, find),
-        (Some((_, name)), None) => select_named(profiles, Some(name), default, find),
+        (None, _) => select_named(profiles, None, default),
+        (Some((_, name)), None) => select_named(profiles, Some(name), default),
         _ => Err(StatusCode::BAD_REQUEST),
     }
 }
 
 /// [`select_profile`] once the request is down to the one name, or none.
-fn select_named<T>(
+fn select_named(
     profiles: &ProfileSet,
     name: Option<&str>,
-    default: Option<&Arc<T>>,
-    find: for<'a> fn(&'a ProfileSet, &str) -> Option<&'a Arc<T>>,
-) -> Result<Arc<T>, StatusCode> {
+    default: Option<&Arc<Profile>>,
+) -> Result<Arc<Profile>, StatusCode> {
     match name {
         None => default.cloned().ok_or(StatusCode::BAD_REQUEST),
-        Some(name) if is_profile_name(name) => find(profiles, name).cloned().ok_or_else(|| {
-            if profiles.contains(name) {
-                StatusCode::BAD_REQUEST
-            } else {
-                StatusCode::NOT_FOUND
-            }
-        }),
+        Some(name) if is_profile_name(name) => {
+            profiles.get(name).cloned().ok_or(StatusCode::NOT_FOUND)
+        }
         Some(_) => Err(StatusCode::BAD_REQUEST),
-    }
-}
-
-/// How the query says to read a fragment, with the name to answer with.
-fn select_input(query: &[(String, String)]) -> Result<(&'static str, Input), StatusCode> {
-    let mut named = query.iter().filter(|(key, _)| key == "input");
-    match (named.next(), named.next()) {
-        (None, _) => Ok(FRAGMENT_INPUTS[0]),
-        (Some((_, wanted)), None) => FRAGMENT_INPUTS
-            .into_iter()
-            .find(|(name, _)| name == wanted)
-            .ok_or(StatusCode::BAD_REQUEST),
-        _ => Err(StatusCode::BAD_REQUEST),
     }
 }
 
@@ -143,7 +115,7 @@ async fn stylesheet(
 ) -> Response {
     let profiles = store.snapshot();
     let default = Some(profiles.default_stylesheet());
-    let profile = select_profile(&profiles, &query, default, ProfileSet::get);
+    let profile = select_profile(&profiles, &query, default);
     respond(profile, source, clean_stylesheet).await
 }
 
@@ -154,67 +126,8 @@ async fn declarations(
 ) -> Response {
     let profiles = store.snapshot();
     let default = profiles.default_declarations();
-    let profile = select_profile(&profiles, &query, default, ProfileSet::get);
+    let profile = select_profile(&profiles, &query, default);
     respond(profile, source, clean_declarations).await
-}
-
-/// Answers with the fragment as it was sent, or with why it is refused. Both are
-/// successes, told apart by a header and never by the body.
-async fn fragment(
-    State(store): State<Arc<Store>>,
-    Query(query): Query<Vec<(String, String)>>,
-    source: Bytes,
-) -> Response {
-    let profiles = store.snapshot();
-    let default = profiles.default_fragment();
-    let profile = match select_profile(&profiles, &query, default, ProfileSet::get_fragment) {
-        Ok(profile) => profile,
-        Err(status) => return status.into_response(),
-    };
-
-    let (input_name, input) = match select_input(&query) {
-        Ok(selected) => selected,
-        Err(status) => return status.into_response(),
-    };
-
-    let compat = profile.compat();
-    let checked = source.clone();
-    let check = move || check_fragment(&checked, compat, input);
-    let rejection = match tokio::task::spawn_blocking(check).await {
-        Ok(Ok(rejection)) => rejection,
-        Ok(Err(error)) => {
-            eprintln!("could not check CSS: {error}");
-            let status = match error {
-                CheckError::NotUtf8 => StatusCode::BAD_REQUEST,
-                CheckError::UnusableEntity => StatusCode::UNPROCESSABLE_ENTITY,
-            };
-            return status.into_response();
-        }
-        Err(error) => {
-            eprintln!("cleaner task failed: {error}");
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-        }
-    };
-
-    let headers = [
-        (header::CONTENT_TYPE.as_str(), "application/octet-stream"),
-        (REVISION_HEADER, profile.revision()),
-        (PROFILE_HEADER, profile.name()),
-        (PROFILE_REVISION_HEADER, profile.revision()),
-        (FRAGMENT_INPUT_HEADER, input_name),
-    ];
-    match rejection {
-        None => (headers, [(FRAGMENT_RESULT_HEADER, "pass")], source).into_response(),
-        Some(rejection) => (
-            headers,
-            [
-                (FRAGMENT_RESULT_HEADER, "reject"),
-                (REJECT_REASON_HEADER, rejection.reason()),
-            ],
-            rejection.into_diagnostic(),
-        )
-            .into_response(),
-    }
 }
 
 /// One profile from one snapshot does the cleaning and names itself in the
@@ -414,141 +327,6 @@ mod tests {
         ] {
             let (status, _, _) = post_list(&store, query, css).await;
             assert_eq!(status, expected, "{query}");
-        }
-    }
-
-    #[tokio::test]
-    async fn answers_a_fragment_with_its_bytes_or_why_not() {
-        let without = two_profiles(r#""https""#).replace(
-            r#""profiles": {"#,
-            r#""profiles": {"old": {"fragment": {"compat": "lj"}},
-                "strict": {"fragment": {"compat": "plain"}},"#,
-        );
-        let file = ProfilesFile::new("fragment", &without);
-        let (store, mut watcher) = store::open(file.0.clone()).unwrap();
-        let fragment = |query: &str| format!("/v1/css/fragment{query}");
-
-        // no default: the profile has to be named
-        let (status, _, _) = post_to(&store, &fragment(""), "ccc").await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-
-        file.write(&without.replace(
-            r#""stylesheet": "one""#,
-            r#""stylesheet": "one", "fragment": "old""#,
-        ));
-        watcher.poll();
-        let source = b"\xef\xbb\xbf%%new%% .comment-bake-cookie { content: \"\xff";
-        let (status, headers, body) = post_to(&store, &fragment(""), source).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(body, source.as_slice());
-        assert_eq!(headers[header::CONTENT_TYPE], "application/octet-stream");
-        assert_eq!(headers[FRAGMENT_RESULT_HEADER], "pass");
-        assert!(!headers.contains_key(REJECT_REASON_HEADER));
-        assert_eq!(headers[PROFILE_HEADER], "old");
-        let revision = store
-            .snapshot()
-            .get_fragment("old")
-            .unwrap()
-            .revision()
-            .to_string();
-        assert_eq!(headers[REVISION_HEADER], revision.as_str());
-        assert_eq!(headers[PROFILE_REVISION_HEADER], revision.as_str());
-
-        let (status, headers, body) = post_to(&store, &fragment("?profile=strict"), source).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(headers[header::CONTENT_TYPE], "application/octet-stream");
-        assert_eq!(headers[PROFILE_HEADER], "strict");
-        assert_ne!(headers[REVISION_HEADER], revision.as_str());
-        assert_eq!(headers[FRAGMENT_RESULT_HEADER], "reject");
-        assert_eq!(headers[REJECT_REASON_HEADER], "scripting");
-        assert_eq!(body, "/* suspect CSS: potential scripting: cookie */");
-
-        // an accepted fragment can read like a rejection: only the header says
-        let comment = "/* suspect CSS: low bytes */";
-        let (_, headers, body) = post_to(&store, &fragment(""), comment).await;
-        assert_eq!(headers[FRAGMENT_RESULT_HEADER], "pass");
-        assert_eq!(body, comment);
-
-        // the Perl cleaner has no result for this either
-        let (status, headers, _) = post_to(&store, &fragment(""), "&#99999999999999999999;").await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-        assert!(!headers.contains_key(FRAGMENT_RESULT_HEADER));
-
-        for (query, expected) in [
-            ("?profile=three", StatusCode::NOT_FOUND),
-            ("?profile=one", StatusCode::BAD_REQUEST),
-            ("?profile=", StatusCode::BAD_REQUEST),
-            ("?profile=Old", StatusCode::BAD_REQUEST),
-            ("?profile=old&profile=strict", StatusCode::BAD_REQUEST),
-            ("?other=1", StatusCode::OK),
-        ] {
-            let (status, _, _) = post_to(&store, &fragment(query), "ccc").await;
-            assert_eq!(status, expected, "{query}");
-        }
-
-        // the other routes cannot use a fragment profile
-        let (status, _, _) = post_css(&store, "?profile=old", "p {}").await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        let (status, _, _) = post_list(&store, "?profile=old", "color: green").await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-    }
-
-    #[tokio::test]
-    async fn reads_a_fragment_as_bytes_or_as_characters() {
-        let profiles = two_profiles(r#""https""#)
-            .replace(
-                r#""stylesheet": "one""#,
-                r#""stylesheet": "one", "fragment": "old""#,
-            )
-            .replace(
-                r#""profiles": {"#,
-                r#""profiles": {"old": {"fragment": {"compat": "lj"}},"#,
-            );
-        let file = ProfilesFile::new("fragment-input", &profiles);
-        let (store, _) = store::open(file.0.clone()).unwrap();
-        let fragment = |query: &str| format!("/v1/css/fragment{query}");
-        // an accented letter ends a word of bytes, and is part of a word of characters
-        let accented = ".parent\u{e9} { margin: 0 }";
-
-        for query in ["", "?input=bytes", "?other=1"] {
-            let (status, headers, body) = post_to(&store, &fragment(query), accented).await;
-            assert_eq!(status, StatusCode::OK, "{query}");
-            assert_eq!(headers[FRAGMENT_INPUT_HEADER], "bytes", "{query}");
-            assert_eq!(headers[FRAGMENT_RESULT_HEADER], "reject", "{query}");
-            assert_eq!(body, "/* suspect CSS: potential scripting: parent */");
-        }
-
-        let characters = fragment("?input=characters");
-        let (status, headers, body) = post_to(&store, &characters, accented).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(headers[FRAGMENT_INPUT_HEADER], "characters");
-        assert_eq!(headers[FRAGMENT_RESULT_HEADER], "pass");
-        assert_eq!(body, accented.as_bytes());
-
-        let (_, headers, _) = post_to(&store, &characters, ".window {}").await;
-        assert_eq!(headers[FRAGMENT_INPUT_HEADER], "characters");
-        assert_eq!(headers[FRAGMENT_RESULT_HEADER], "reject");
-
-        // only characters have to be UTF-8
-        let latin1 = b"content: \"caf\xe9\"";
-        let (status, headers, _) = post_to(&store, &characters, latin1).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert!(!headers.contains_key(FRAGMENT_RESULT_HEADER));
-        let (status, _, body) = post_to(&store, &fragment("?input=bytes"), latin1).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(body, latin1.as_slice());
-
-        for query in [
-            "?input=",
-            "?input",
-            "?input=Bytes",
-            "?input=utf-8",
-            "?input=bytes&input=bytes",
-            "?input=characters&input=bytes",
-        ] {
-            let (status, headers, _) = post_to(&store, &fragment(query), "ccc").await;
-            assert_eq!(status, StatusCode::BAD_REQUEST, "{query}");
-            assert!(!headers.contains_key(FRAGMENT_INPUT_HEADER), "{query}");
         }
     }
 
